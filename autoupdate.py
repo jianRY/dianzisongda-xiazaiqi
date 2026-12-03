@@ -104,6 +104,13 @@ CFG = _core.UpdaterConfig(
     site_label="备用源",          # 本项目历史文案（界面/日志里显示自有站）
     trust_site_meta=True,
     require_sha256=True,
+    # 检查更新的源顺序（2026-12-03 起）：
+    #   加速镜像（gh-proxy → ghfast）→ GitHub 主站 → 备用站 → API 兜底
+    # 逐个尝试、成功即停；国内直连 github.com 经常超时，镜像先顶上。
+    # ⚠️ 打开它等于接受「镜像可改写 update.json（含 sha256）」的风险，
+    #    只在本项目开启；共享内核里另外三个项目保持默认 False。
+    mirror_meta_first=True,
+    meta_mirrors=_core.META_MIRROR_PREFIXES,
     # settle_after_update 的清理是否丢后台线程（各项目历史行为不同，见内核说明）
     settle_background=False,
     ssl_context=_ssl_context,
@@ -113,6 +120,7 @@ CFG = _core.UpdaterConfig(
 
 UA = _core.UA
 MIRROR_PREFIXES = _core.MIRROR_PREFIXES
+META_MIRROR_PREFIXES = _core.META_MIRROR_PREFIXES
 API_MIRROR_PREFIXES = _core.API_MIRROR_PREFIXES
 PROBE_BYTES = _core.PROBE_BYTES
 PROBE_TIMEOUT = _core.PROBE_TIMEOUT
@@ -327,15 +335,26 @@ def fetch_update_info(latest_api_url=None, timeout=5, log_fn=None):
     if cfg is not CFG:
         _log("按调用方传入的地址检查仓库：%s" % cfg.repo)
 
+    # 顺序由内核的 meta_candidates 决定（本项目已开 mirror_meta_first）：
+    #   加速镜像 → GitHub 主站 → 备用站；逐个试、成功即停。
     for url, source in _core.meta_candidates(cfg):
         try:
             d = _http_json(url, timeout)
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
+            # 单源失败/超时/不可用 → 记一行，换下一个（与内核 check_update 同语义）
+            _log("· %s 不可用（%s），尝试下一个源"
+                 % (source, _core._short_err(e)))
             continue
-        info = _core._parse_update_json(cfg, d, source)
+        try:
+            info = _core._parse_update_json(cfg, d, source)
+        except Exception as e:  # noqa: BLE001
+            _log("· %s 返回的内容无法解析（%s），尝试下一个源"
+                 % (source, _core._short_err(e)))
+            continue
         if info:
             _log("已从 %s 获取版本信息：v%s" % (source, info.version))
             return info.to_dict()
+        _log("· %s 返回的内容缺少版本号或下载地址，尝试下一个源" % source)
 
     try:
         info = _core.fetch_latest_release(cfg, timeout=10)
