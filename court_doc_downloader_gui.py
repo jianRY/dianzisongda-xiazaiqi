@@ -16,7 +16,8 @@
         ② 按 PDF 文件名各自建子文件夹存放对应图片（多页自动加页码）
     - 带进度条（份数 + 百分比），实时显示“已下载 / 总份数 (xx%)”
     - 下载中按钮变为“取消下载”，点击可中途取消未完成的任务
-    - 每个案件自动建子文件夹：法院名_案号_启动时间戳\（时间戳为年月日时分秒纯数字，避免同名法院不同链接合并）
+    - 每次下载都新建独立子文件夹：法院名[案号]_启动时间戳（14 位纯数字）。
+      同案号重复下载也各建一个，互不复用、互不覆盖；同名撞车时自动加 _2、_3…
 
 原理（与命令行版一致，已实测）：
     - 文书列表接口免登录：POST .../getWsListBySdbhNew，body 含 qdbh/sdbh/sdsin
@@ -68,7 +69,7 @@ RETRY_BACKOFF = 2.0
 # ⚠️ 这个常量必须和发版参数严格一致。v2.10.1 就因为只改了产物名和 CHANGELOG、
 #    忘了改这里，导致用户每次启动都弹「发现新版本 v2.10.1」→ 点了更新装回
 #    v2.10.1 → 重启又弹 —— 永远升不掉。发版脚本 release_all.py 现在会强制校验它。
-VERSION = "2.17.1"
+VERSION = "2.18.0"
 # 软件名（唯一来源）：用于窗口标题、更新弹窗、以及**更新后的文件名**
 # （绿色版会被改名为「法院文书下载器_v2.7.exe」；安装版保持固定名「法院文书下载器.exe」）
 APP_NAME = "法院文书下载器"
@@ -634,40 +635,43 @@ def safe_ext(wjgs, url):
         ext = ("." + m.group(1).lower()) if m else ".pdf"
     return ext
 
-def _find_existing_case_dir(base, prefix):
-    """在 base 下找「同一案件」已有的文件夹（名 == prefix 或 prefix_时间戳），取最近修改的。
+def _unique_dir(base, stem):
+    """在 base 下取一个**未被占用**的目录路径：stem、stem_2、stem_3…
 
-    用途：勾选「跳过已存在的同名文书」时复用旧文件夹，否则每次运行都新建带时间戳的
-    文件夹，文件永远不存在 → 跳过逻辑形同虚设。
+    ⚠️ 为什么必须查重：时间戳只到秒，同一秒内跑两次（或系统时间被回调）会撞名；
+       原来靠 `makedirs(exist_ok=True)` 直接沿用同名目录，两批文书就混进一个文件夹了。
     """
-    best, best_mt = None, -1.0
-    try:
-        if prefix and os.path.isdir(base):
-            # 只认两种名字：`prefix` 本身，或 `prefix_<数字>`（我们创建的
-            # 「法院_案号_年月日时分秒」）。原来用 startswith(prefix + "_")，
-            # 会把「案号是本案号前缀」的另一个案件也当成同一案（123 匹配 1234_…），
-            # 于是两份不同案子的文书被合并进同一个文件夹。
-            pat = re.compile(r"^%s_\d{1,20}$" % re.escape(prefix))
-            for name in os.listdir(base):
-                if name != prefix and not pat.match(name):
-                    continue
-                full = os.path.join(base, name)
-                if not os.path.isdir(full):
-                    continue
-                mt = os.path.getmtime(full)
-                if mt > best_mt:
-                    best, best_mt = full, mt
-    except OSError:
-        pass
-    return best
+    cand = os.path.join(base, stem)
+    n = 2
+    while os.path.exists(cand):
+        cand = os.path.join(base, "%s_%d" % (stem, n))
+        n += 1
+    return cand
+
+
+def _make_case_dir(base, court, caseno, now=None):
+    """为**本次任务**新建一个案件文件夹：`法院名[_案号]_<年月日时分秒>`。
+
+    ⚠️ v2.18.0 起每次识别到案号都新建独立文件夹，**不再复用**同案号的旧目录。
+       旧实现会在保存根目录里翻出上一次的 `法院名_案号_时间戳` 并直接复用，
+       导致不同时间 / 不同批次的文书混在一个目录里，事后分不清哪批是哪次下的。
+       现在只有「同一次任务内的同一条链接」才会落在同一个目录（同目录内重名另行去重）。
+    """
+    parts = [court or "未知法院"]
+    if caseno:
+        parts.append(caseno)
+    parts.append(now or time.strftime("%Y%m%d%H%M%S"))
+    return _unique_dir(base, sanitize_filename("_".join(parts).strip("_ ")))
 
 
 def _looks_complete(path):
-    """磁盘上已有文件能否当作「已下载完成」（跳过判定用）。
+    """磁盘上已有文件能否当作「已下载完成」（半截文件判定）。
 
     光看「大小 > 0」不够：旧版本是直接往目标文件写的，中断/被强杀会留下
-    半截文件，一旦被判定为「已存在」跳过，这一份就永远缺了。
-    这里对 .pdf 额外验一下魔数；不像 PDF 就重新下载（重下会覆盖它）。
+    半截文件，一旦被当成完整文件就会永远缺这一份。这里对 .pdf 额外验一下魔数。
+
+    ⚠️ v2.18.0 起生产路径已没有「已存在就跳过」的调用点（案件文件夹每次新建），
+       函数保留：它同时被回归测试用作「半截文件判定」的基准，且删掉对任何人都没好处。
     """
     try:
         if os.path.getsize(path) <= 0:
@@ -813,7 +817,7 @@ def load_config():
     # auto_open_mode 默认 = 打开保存根目录（v2.6 起）。旧默认是「不自动打开」，
     # 下载完看不到任何反应（尤其下载失败时），用户会以为「点了没下载」。
     cfg = {"out_dir": "", "auto_open_mode": AUTO_OPEN_ROOT, "convert_jpg": False,
-           "jpg_mode": 0, "auto_update": True, "skip_existing": True,
+           "jpg_mode": 0, "auto_update": True,
            "migrated_open": False}
     try:
         with open(config_path(), "r", encoding="utf-8") as f:
@@ -837,7 +841,6 @@ def load_config():
         if jm in (0, 1):
             cfg["jpg_mode"] = jm
         cfg["auto_update"] = bool(data.get("auto_update", True))
-        cfg["skip_existing"] = bool(data.get("skip_existing", True))
     except Exception:
         pass
     if not cfg["out_dir"]:
@@ -870,8 +873,7 @@ def _atomic_write_json(path, data):
         raise
 
 
-def save_config(out_dir, auto_open_mode, convert_jpg, jpg_mode, auto_update=None,
-                skip_existing=True):
+def save_config(out_dir, auto_open_mode, convert_jpg, jpg_mode, auto_update=None):
     """保存配置。
 
     auto_update 传 None = 「沿用配置文件里已有的值」，这是必须有别于 True 的语义：
@@ -907,10 +909,13 @@ def save_config(out_dir, auto_open_mode, convert_jpg, jpg_mode, auto_update=None
             "convert_jpg": bool(convert_jpg),
             "jpg_mode": int(jpg_mode),
             "auto_update": bool(auto_update),
-            "skip_existing": bool(skip_existing),
             # 标记：auto_open_mode 的一次性迁移已执行过，之后用户手选「不打开」不再被覆盖
             "migrated_open": True,
         })
+        # v2.18.0 起「跳过已存在的同名文书」这个功能整体移除（案件文件夹每次新建，
+        # 跨批次跳过会导致新批次缺文件）。旧配置里残留的键一并清掉，免得日后有人
+        # 看到 skip_existing=true 又以为它还在生效。
+        data.pop("skip_existing", None)
         _atomic_write_json(p, data)
     except Exception:
         pass
@@ -956,12 +961,11 @@ class App:
         self.auto_open_mode = cfg.get("auto_open_mode", AUTO_OPEN_ROOT)
         self.convert_jpg = bool(cfg.get("convert_jpg", False))
         self.jpg_mode = cfg.get("jpg_mode", 0)
-        self.skip_existing = bool(cfg.get("skip_existing", True))
         if cfg.get("migrated_open"):
             # 老配置的「不自动打开」已一次性升级为「打开保存根目录」，把迁移标记落盘，
             # 保证只迁移这一次（此后用户手选「不打开」会被永久尊重）。
             save_config(self.out_dir, self.auto_open_mode, self.convert_jpg,
-                        self.jpg_mode, skip_existing=self.skip_existing)
+                        self.jpg_mode)
         self.last_case_dir = None
         self.running = False
         self.stop_event = threading.Event()  # 取消下载信号
@@ -1101,13 +1105,6 @@ class App:
             r3b, text="转换为 JPG 图片（长边 2000px 高质量）",
             variable=self.convert_var, command=self._sync_jpg_state)
         self.convert_check.pack(side="left")
-        # ③-c 重复下载处理
-        r3c = tk.Frame(c3.body, bg=sk.card)
-        r3c.pack(fill="x", pady=(K.u(9), 0))
-        self.skip_var = tk.BooleanVar(value=self.skip_existing)
-        self.skip_var.trace_add("write", self._on_skip_existing_changed)
-        K.RoundCheck(r3c, text="跳过已存在的同名文书（重复下载省时省流量）",
-                     variable=self.skip_var).pack(side="left")
 
         # ── 开始按钮 ──
         self.btn_start = K.RoundButton(root, text="开始下载", command=self.on_start,
@@ -1341,8 +1338,7 @@ class App:
 
     def _save_cfg(self):
         """统一保存：一次写全所有配置项，避免各调用点漏参数。"""
-        save_config(self.out_dir, self.auto_open_mode, self.convert_jpg, self.jpg_mode,
-                    skip_existing=self.skip_existing)
+        save_config(self.out_dir, self.auto_open_mode, self.convert_jpg, self.jpg_mode)
 
     def _on_path_var_changed(self, *_):
         val = self.path_var.get().strip()
@@ -1369,10 +1365,6 @@ class App:
 
     def _on_jpg_mode_changed(self, *_):
         self.jpg_mode = int(self.jpg_mode_var.get())
-        self._save_cfg()
-
-    def _on_skip_existing_changed(self, *_):
-        self.skip_existing = bool(self.skip_var.get())
         self._save_cfg()
 
     def _sync_jpg_state(self):
@@ -1656,15 +1648,13 @@ class App:
             "     - 模式一：所有图片放到一个「图片」文件夹；\n"
             "     - 模式二：按 PDF 文件名各自建子文件夹存放。\n"
             "     - 图片长边 2000 像素、高质量、短边自适应；多页自动加页码。\n"
-            "   · 重复下载处理：默认勾选「跳过已存在的同名文书」，\n"
-            "     识别到案号时会复用上次的案件文件夹，已下过的文书直接跳过，\n"
-            "     省时省流量；需要整案重新下载就先取消勾选。\n"
             "4. 开始：点「开始下载」，进度条实时显示「已下载 / 总份数 (百分比)」。\n"
             "   · 同一案件的多份文书会用 %d 个线程并发下载，速度更快。\n"
             "   · 下载过程中按钮变为「取消下载」，点击可中途取消未完成任务。\n"
             "   · 下载中直接关闭窗口会先询问，未完成文件会被清理。\n"
-            "   · 每个案件会自动建子文件夹：法院名_案号_<启动时间戳>，\n"
-            "     防止同名法院不同链接的文件被合并。\n\n"
+            "   · 每次下载都新建独立子文件夹：法院名_案号_<启动时间>。\n"
+            "     同一个案号重复下载也各建一个，不会和上一次的文件混在一起；\n"
+            "     文件夹名万一撞了（同一秒内跑两次）会自动加 _2、_3，绝不覆盖。\n\n"
             "————————— 自动更新 —————————\n"
             "· 程序启动时会自动检查更新，发现新版会弹窗显示本次更新内容。\n"
             "· 弹窗三选：立即更新 / 本次忽略 / 以后不再提醒。\n"
@@ -1905,7 +1895,6 @@ class App:
         ctx, _ssl_info = ssl_trust.build_ssl_context(log_fn=self.log_msg)
         total_ok = 0
         total_all = 0
-        total_skip = 0   # 已存在而跳过的份数（不计入成功）
         done_count = 0
         total_docs = 0
         cancelled = False
@@ -1970,20 +1959,9 @@ class App:
                 caseno = params["caseno"] or ""
                 base = self.out_dir or default_out_dir()
                 os.makedirs(base, exist_ok=True)
-                # 案件文件夹前缀 = 法院名[_案号]。只有识别到案号才有「同一案件」的判定依据，
-                # 所以仅在 caseno 非空时才允许复用旧文件夹 —— 否则同一法院的不同链接会被合并。
-                prefix = sanitize_filename((court + ("_" + caseno if caseno else "")).strip("_ "))
-                case_dir = None
-                if self.skip_existing and caseno:
-                    case_dir = _find_existing_case_dir(base, prefix)
-                if case_dir:
-                    self.log_msg("→ 复用已有案件文件夹（同案重下，跳过已下载的文书）")
-                else:
-                    # 新建文件夹带启动时间戳（年月日时分秒），避免同名法院不同链接合并
-                    folder = sanitize_filename(
-                        (court + ("_" + caseno if caseno else "") + "_"
-                         + time.strftime("%Y%m%d%H%M%S")).strip("_ "))
-                    case_dir = os.path.join(base, folder)
+                # 每次识别到案号都新建独立文件夹（v2.18.0）：不再复用同案号的旧目录。
+                # 时间戳只到秒，同秒撞名时自动加 _2、_3…（绝不覆盖、绝不混用）。
+                case_dir = _make_case_dir(base, court, caseno)
                 os.makedirs(case_dir, exist_ok=True)
                 with self._cancel_lock:
                     self.last_case_dir = case_dir
@@ -2012,20 +1990,10 @@ class App:
                     i_, d_, full_, raw_, ext_, base_name_ = job
                     if self.stop_event.is_set():
                         return (i_, raw_, "cancelled", None, full_)
-                    # 已存在同名文件跳过：重复下载同一案件时省时省流量
-                    # （复用了旧案件文件夹才可能命中；需要重下时取消勾选即可）
-                    if self.skip_existing and _looks_complete(full_):
-                        msg = "    ⏭ 已存在，跳过：%s" % os.path.basename(full_)
-                        # 上次可能没勾转 JPG，本次勾了 → 补转一次，否则用户会以为转换丢了
-                        if (self.convert_jpg
-                                and os.path.basename(full_).lower().endswith(".pdf")):
-                            try:
-                                if not _jpg_output_exists(full_, case_dir, self.jpg_mode):
-                                    cnt = convert_pdf_to_jpg(full_, case_dir, self.jpg_mode)
-                                    msg += "  ✓ 补转 JPG：%d 页" % cnt
-                            except Exception as e2:  # noqa: BLE001
-                                msg += "  ✗ 转 JPG 失败：%s" % e2
-                        return (i_, raw_, "skip", msg, full_)
+                    # v2.18.0 起这里**不再有**「已存在就跳过」分支：案件文件夹每次都是
+                    # 新建的，目录里不可能有上一批留下的文件；同一批内的重名在建 job 时
+                    # 已用 used_names 去重成 `名字(2).pdf`。跳过判定一旦跨批次生效，
+                    # 就会出现「旧文件夹里有同名文书 → 这次干脆不下」，正是要消灭的混用行为。
                     # 流水行不再打印文书名：日志可能被整份外发，而文书名有时直接
                     # 含当事人姓名（「XX 与 YY 民间借贷纠纷判决书」）。序号 + 进度条
                     # 已经说明进度，具体是哪份，看下载完的文件夹即可。
@@ -2053,7 +2021,6 @@ class App:
                         return (i_, raw_, "fail", "    ✗ 失败：%s" % e, full_)
 
                 success = 0
-                skipped = 0
                 with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
                     futures = {ex.submit(_do_one, j): j for j in jobs}
                     for fut in as_completed(futures):
@@ -2067,11 +2034,6 @@ class App:
                         self.log_msg(msg)
                         if status == "ok":
                             success += 1
-                        elif status == "skip":
-                            # ⚠️ 跳过**不等于下载成功**：单独计数，否则「勾了跳过已存在
-                            #    + 文件全都已下过」时，会弹出「108 份文书已下载」而实际一份
-                            #    都没下 —— 这正是 v2.6「下载失败却提示成功」那类坑的变种。
-                            skipped += 1
                         elif status == "cancelled":
                             # 已取消：剩余 future 还在跑，等它们自己看到 stop_event 退出
                             pass
@@ -2085,12 +2047,8 @@ class App:
                             cancelled = True
 
                 total_ok += success
-                total_skip += skipped
                 total_all += len(docs)
-                if skipped and not success:
-                    self.log_msg("--- 本案完成：全部 %d 份均已存在，无需下载 ---" % skipped)
-                else:
-                    self.log_msg("--- 本案完成：%d / %d 份 ---" % (success, len(docs)))
+                self.log_msg("--- 本案完成：%d / %d 份 ---" % (success, len(docs)))
 
                 # 模式：打开每个案件文件夹
                 if self.auto_open_mode == AUTO_OPEN_EACH and not cancelled:
@@ -2109,8 +2067,8 @@ class App:
                     "已取消", "下载已取消。成功 %d / %d 份，详见日志。" % (ok, al)))
             else:
                 self.log_msg("")
-                self.log_msg("=== 全部完成：成功 %d / %d 份（跳过 %d 份已存在，共 %d 个链接，%d 个未取到清单）==="
-                             % (total_ok, total_all, total_skip, len(tasks), failed_cases))
+                self.log_msg("=== 全部完成：成功 %d / %d 份（共 %d 个链接，%d 个未取到清单）==="
+                             % (total_ok, total_all, len(tasks), failed_cases))
                 if total_all == 0:
                     # ⚠️ 一份都没拿到时必须报错，绝不能提示「下载完成」——
                     #    旧版正是在这里骗了用户：链接全过期 → 弹「下载完成」→ 桌面空空。
@@ -2125,26 +2083,17 @@ class App:
                         "完整日志已保存到：\n%s\n\n"
                         "（日志已自动去除链接中的访问凭证；如仍需发送，"
                         "建议先看一眼内容）" % (n, le or "（未捕获到具体原因，见日志）", ld)))
-                elif failed_cases or total_ok + total_skip < total_all:
+                elif failed_cases or total_ok < total_all:
                     self._ui(lambda ok=total_ok, al=total_all, fc=failed_cases,
-                                    sk=total_skip, le=last_error: messagebox.showwarning(
+                                    le=last_error: messagebox.showwarning(
                                  "部分完成",
-                                 "成功 %d / %d 份文书%s；另有 %d 个链接未能获取清单。\n\n"
+                                 "成功 %d / %d 份文书；另有 %d 个链接未能获取清单。\n\n"
                                  "失败原因：%s\n\n详见日志。"
-                                 % (ok, al,
-                                    ("，%d 份已存在被跳过" % sk) if sk else "",
-                                    fc, le or "见日志")))
-                elif total_ok == 0 and total_skip > 0:
-                    # ⚠️ 全是「已存在跳过」时不能说「已下载」—— 一份都没下。
-                    #    这是 v2.6「假成功提示」的同类问题，弹错会让用户以为下过了。
-                    self._ui(lambda n=len(tasks), sk=total_skip: messagebox.showinfo(
-                        "无需下载", "全部 %d 份文书均已存在，本次未重复下载。\n\n"
-                        "%d 个案件文件夹，内容完好。" % (sk, n)))
+                                 % (ok, al, fc, le or "见日志")))
                 else:
-                    extra = ("，%d 份已存在被跳过" % total_skip) if total_skip else ""
-                    self._ui(lambda n=len(tasks), ok=total_ok, sk=total_skip:
+                    self._ui(lambda n=len(tasks), ok=total_ok:
                              messagebox.showinfo(
-                        "下载完成", "全部 %d 个案件、%d 份文书已下载%s。" % (n, ok, extra)))
+                        "下载完成", "全部 %d 个案件、%d 份文书已下载。" % (n, ok)))
                 # 自动打开保存位置：一个案件文件夹都没建起来时（链接全失效），
                 # 也要按设置打开根目录，否则用户看到的是「点了下载毫无反应」。
                 if self.auto_open_mode == AUTO_OPEN_ROOT:

@@ -17,7 +17,7 @@
 
 特点：
     - 零第三方依赖，只用 Python 标准库（Windows / macOS / Linux 均自带 python3 即可）
-    - 自动建文件夹：法院名_案号/
+    - 自动建文件夹：法院名[案号]_启动时间戳（每次运行各建一个，同案号也不复用）
     - 生成 manifest.json（机器可读）和 送达清单.txt（人读）
     - 失败自动重试，文件名非法字符自动清洗
 
@@ -382,8 +382,16 @@ def main():
     #    否则下一行 court + "_" 会抛 TypeError。
     court = docs[0].get("c_fymc") or "未知法院"
     caseno = params["caseno"] or ""
-    folder_name = sanitize_filename((court + ("_" + caseno if caseno else "")).strip("_ "))
-    out_dir = os.path.join(args.out, folder_name)
+    # 每次运行都新建独立目录：法院名[案号]_启动时间戳。
+    # 旧实现是 `法院名_案号/`，同一个案子跑两次会写进同一个文件夹，前后两批混在一起。
+    stem = sanitize_filename("_".join(
+        [court] + ([caseno] if caseno else []) + [time.strftime("%Y%m%d%H%M%S")]
+    ).strip("_ "))
+    out_dir = os.path.join(args.out, stem)
+    n = 2
+    while os.path.exists(out_dir):     # 同一秒内跑两次会撞名 → 加 _2、_3，绝不覆盖
+        out_dir = os.path.join(args.out, "%s_%d" % (stem, n))
+        n += 1
     os.makedirs(out_dir, exist_ok=True)
     log("→ 下载目录：%s" % os.path.abspath(out_dir))
 
