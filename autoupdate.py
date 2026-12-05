@@ -111,6 +111,12 @@ CFG = _core.UpdaterConfig(
     #    只在本项目开启；共享内核里另外三个项目保持默认 False。
     mirror_meta_first=True,
     meta_mirrors=_core.META_MIRROR_PREFIXES,
+    # 镜像元数据必须与可信源交叉核验（2026-12-05 堵口子）：
+    #   镜像给的 update.json 里的 sha256，必须与 api.github.com 的 digest
+    #   或备用站的 sha256 一致，否则丢弃该源、继续试下一个。
+    #   strict=True ⇒ 核验取不到可信值时宁可不更新（安全优先）。
+    cross_check_mirror_meta=True,
+    cross_check_strict=True,
     # settle_after_update 的清理是否丢后台线程（各项目历史行为不同，见内核说明）
     settle_background=False,
     ssl_context=_ssl_context,
@@ -352,6 +358,15 @@ def fetch_update_info(latest_api_url=None, timeout=5, log_fn=None):
                  % (source, _core._short_err(e)))
             continue
         if info:
+            # ⚠️ 核验必须在**适配层这份独立循环**里也做一遍（GUI 走的就是这里）。
+            #    内核 check_update 里那份改不到这条路径，v2.19.0 已经踩过同类坑。
+            use, why, verified = _core.cross_check_mirror_meta(cfg, url, info)
+            if not use:
+                _log("· %s 未采用（%s），尝试下一个源" % (source, why))
+                continue
+            if verified is not None:
+                info.meta_verified = verified
+                _log("✓ 镜像元数据已核验：%s" % why)
             _log("已从 %s 获取版本信息：v%s" % (source, info.version))
             return info.to_dict()
         _log("· %s 返回的内容缺少版本号或下载地址，尝试下一个源" % source)
